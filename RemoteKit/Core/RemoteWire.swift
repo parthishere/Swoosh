@@ -32,6 +32,13 @@ enum RemoteLimits {
     static let maxApps = 2048
     static let maxParameterSets = 8
     static let maxParameterSetSize = 4096
+    static let maxMACs = 8
+    static let maxThumbnail = 512 * 1024
+    static let maxIcon = 1024 * 1024
+    /// Text or an image on the clipboard.
+    static let maxClipboard = 16 * 1024 * 1024
+    static let maxFiles = 1000
+    static let maxChunk = 1024 * 1024
 }
 
 struct ByteWriter {

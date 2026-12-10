@@ -308,6 +308,46 @@ do {
     check(throwsError { _ = try i2.start() }, "handshake: starting twice throws")
 }
 
+// MARK: - Pairing by comparing six digits
+
+do {
+    func compare(host: SoftwareIdentity = hostID, viewer: SoftwareIdentity = viewerID, allows: Bool = true,
+                 reveal: Data? = nil) -> (HandshakeOutcome?, HandshakeOutcome?) {
+        let i = HandshakeInitiator(identity: viewer, mode: .compare)
+        i.testingReveal = reveal
+        let r = HandshakeResponder(identity: host, pairing: { nil }, allowsComparing: allows, isTrusted: { _ in false })
+        guard let m1 = try? i.start(), let m2 = try? r.respond(to: m1), let (m3, vo) = try? i.finish(m2) else { return (nil, nil) }
+        return (vo, try? r.finish(m3))
+    }
+    let (v, h) = compare()
+    check(v != nil && h != nil && v?.pairing == true && h?.pairing == true, "compare: a viewer and a host pair without a code")
+    check(v?.sas != nil && v?.sas == h?.sas, "compare: both show the same six digits (\(v?.sas ?? "-"))")
+    check(v?.sas?.range(of: #"^[0-9]{3} [0-9]{3}$"#, options: .regularExpression) != nil, "compare: written as 482 913")
+    check(v?.peer == hostID.publicIdentity && h?.peer == viewerID.publicIdentity, "compare: each learns the other's identity, to pin once confirmed")
+    let codes = Set((0..<20).compactMap { _ in compare().0?.sas })
+    check(codes.count >= 18, "compare: the digits differ from one pairing to the next")
+    check(compare(allows: false).1 == nil, "compare: a host that isn't sharing refuses")
+    check(compare(reveal: Data(repeating: 7, count: 32)).1 == nil, "compare: a viewer revealing something other than what it committed to is refused")
+    // A man in the middle runs a handshake with each side: the two sides' digits don't match.
+    let mallory = try! SoftwareIdentity()
+    var matched = 0
+    for _ in 0..<10 {
+        let (toViewer, _) = compare(host: mallory, viewer: viewerID)
+        let (_, toHost) = compare(host: hostID, viewer: mallory)
+        if toViewer?.sas == toHost?.sas { matched += 1 }
+    }
+    check(matched == 0, "compare: someone in the middle gets different digits on each side")
+    let paired = handshake(mode: .paired(expecting: hostID.publicIdentity), trusted: [viewerID.publicIdentity])
+    let coded = PairingCode.generate()
+    let byCode = handshake(mode: .pairing(coded), hostCode: coded)
+    check(paired.viewer?.sas == nil && byCode.viewer?.sas == nil, "compare: other handshakes have no digits")
+    // Through sessions: the digits are there once the session is open.
+    let w = Wire(host: RemoteSession(role: .host(identity: hostID, pairing: { nil }, allowsComparing: true, isTrusted: { _ in false })),
+                 viewer: RemoteSession(role: .viewer(identity: viewerID, mode: .compare)))
+    w.viewer.start(); w.pump()
+    check(w.host.state == .open && w.host.sas != nil && w.host.sas == w.viewer.sas, "compare: sessions open with the same digits on both sides")
+}
+
 // MARK: - The encrypted channel
 
 do {
@@ -369,6 +409,16 @@ do {
         .pointer(RemotePointerEvent(window: 42, kind: .scroll, button: .left, x: 0.5, y: 0.5, clicks: 0, dx: -3.5, dy: 12, modifiers: 0)),
         .key(RemoteKeyEvent(window: 42, keyCode: 0x24, down: true, modifiers: 0x10_0000)),
         .windowClosed(window: 42), .ping(77), .pong(77), .bye(reason: "closed"), .denied(reason: "not shared"),
+        .pairConfirm(accepted: true), .pairConfirm(accepted: false),
+        .hostDetails(wakeMACs: ["a4:83:e7:01:02:03", "a4:83:e7:01:02:04"]),
+        .resize(window: 42, width: 1280.5, height: 800),
+        .requestThumbnails, .thumbnail(window: 42, jpeg: randomData(900)),
+        .requestIcon(bundleID: "com.apple.Notes"), .icon(bundleID: "com.apple.Notes", png: randomData(300)),
+        .clipboard(RemoteClipboard(items: [.text("hello ✓"), .image(type: "public.png", data: randomData(500)),
+                                           .files(transfer: 9, names: ["a.pdf", "b c.txt"], sizes: [12, 0])], dropped: true)),
+        .clipboard(RemoteClipboard(items: [], dropped: false)),
+        .fileChunk(RemoteFileChunk(transfer: 9, file: 1, offset: 1 << 20, data: randomData(700), last: true)),
+        .transferDone(transfer: 9, ok: true),
     ]
     var allRound = true
     for m in samples where (try? RemoteMessage.decode(m.encoded)) != m {
@@ -376,6 +426,15 @@ do {
         allRound = false
     }
     check(allRound, "messages: every kind there and back")
+    check(throwsError { _ = try RemoteMessage.decode(RemoteMessage.resize(window: 1, width: .infinity, height: 1).encoded) },
+          "messages: a resize to infinity is refused")
+    check(throwsError { _ = try RemoteMessage.decode(RemoteMessage.resize(window: 1, width: -5, height: 1).encoded) },
+          "messages: a resize to a negative size is refused")
+    let badFiles = RemoteMessage.clipboard(RemoteClipboard(items: [.files(transfer: 1, names: ["a"], sizes: [1, 2])], dropped: false))
+    check(throwsError { _ = try RemoteMessage.decode(badFiles.encoded) }, "messages: files whose names and sizes don't pair up are refused")
+    let bigChunk = RemoteMessage.fileChunk(RemoteFileChunk(transfer: 1, file: 0, offset: 0, data: Data(count: RemoteLimits.maxChunk + 1), last: false))
+    check(throwsError { _ = try RemoteMessage.decode(bigChunk.encoded) }, "messages: a file chunk over the limit is refused")
+
     check(throwsError { _ = try RemoteMessage.decode(Data()) } && throwsError { _ = try RemoteMessage.decode(Data([0xEE])) },
           "messages: empty and unknown kinds are refused")
     check(throwsError { _ = try RemoteMessage.decode(RemoteMessage.ping(1).encoded + Data([0])) }, "messages: trailing bytes are refused")

@@ -46,6 +46,9 @@ struct HandshakeOutcome {
     let pairing: Bool
     /// The same on both sides, different every session.
     let sessionID: Data
+    /// Pairing by comparing: the six digits both Macs show ("482 913"). Pin the peer only once
+    /// the user saw the same digits on both.
+    var sas: String? = nil
 }
 
 private func random(_ n: Int) -> Data {
@@ -78,25 +81,43 @@ private struct Schedule {
 }
 
 /// Seals an identity and its signature under a one-time handshake key.
-private func seal(proof identity: RemoteSigner, signing th: Data, context: String, key: SymmetricKey) throws -> Data {
-    let plain = identity.publicIdentity.encoded + (try identity.sign(th, context: context))
+private func seal(proof identity: RemoteSigner, signing th: Data, context: String, key: SymmetricKey, extra: Data = Data()) throws -> Data {
+    let plain = identity.publicIdentity.encoded + (try identity.sign(th, context: context)) + extra
     let box = try AES.GCM.seal(plain, using: key, nonce: zeroNonce, authenticating: th)
     return box.ciphertext + box.tag
 }
-private func open(proof sealed: Data, signedOver th: Data, context: String, key: SymmetricKey) throws -> RemotePublicIdentity {
-    guard sealed.count == Size.proof + Size.tag else { throw RemoteError.malformed }
+private func open(proof sealed: Data, signedOver th: Data, context: String, key: SymmetricKey, extra: Int = 0) throws -> (RemotePublicIdentity, Data) {
+    guard sealed.count == Size.proof + extra + Size.tag else { throw RemoteError.malformed }
     let plain: Data
     do {
-        let box = try AES.GCM.SealedBox(nonce: zeroNonce, ciphertext: sealed.prefix(Size.proof), tag: sealed.suffix(Size.tag))
+        let box = try AES.GCM.SealedBox(nonce: zeroNonce, ciphertext: sealed.prefix(Size.proof + extra), tag: sealed.suffix(Size.tag))
         plain = try AES.GCM.open(box, using: key, authenticating: th)
     } catch {
         throw RemoteError.authenticationFailed
     }
     let peer = try RemotePublicIdentity(encoded: plain.prefix(RemotePublicIdentity.encodedSize))
-    guard peer.verify(plain.suffix(from: plain.startIndex + RemotePublicIdentity.encodedSize), for: th, context: context) else {
+    let signature = plain.dropFirst(RemotePublicIdentity.encodedSize).prefix(Size.proof - RemotePublicIdentity.encodedSize)
+    guard peer.verify(Data(signature), for: th, context: context) else {
         throw RemoteError.authenticationFailed
     }
-    return peer
+    return (peer, Data(plain.suffix(extra)))
+}
+
+/// Pairing by comparing: the viewer commits to a secret in its first message and reveals it in
+/// its last. The digits come from the transcript up to the host's reply and that secret, so a man
+/// in the middle must fix each side's digits before he can know them: one guess in a million.
+private enum Compare {
+    static let secretSize = 32
+    static func commitment(_ secret: Data) -> Data {
+        Data(SHA256.hash(data: Data("ClickKit Remote v1 commit".utf8) + secret))
+    }
+    static func digits(_ schedule: Schedule, th2: Data, secret: Data) -> String {
+        let k = HKDF<SHA384>.deriveKey(inputKeyMaterial: schedule.prk, salt: th2,
+                                       info: Data("ClickKit Remote v1 sas".utf8) + secret, outputByteCount: 4)
+        let n = k.withUnsafeBytes { $0.reduce(UInt32(0)) { $0 << 8 | UInt32($1) } } % 1_000_000
+        let six = String(format: "%06u", n)
+        return "\(six.prefix(3)) \(six.suffix(3))"
+    }
 }
 
 /// The viewer's side.
@@ -106,6 +127,8 @@ final class HandshakeInitiator {
         case paired(expecting: RemotePublicIdentity)
         /// First time, with the code the host shows.
         case pairing(PairingCode)
+        /// First time, by comparing six digits on both screens.
+        case compare
     }
     private let identity: RemoteSigner
     private let mode: Mode
@@ -113,6 +136,9 @@ final class HandshakeInitiator {
     private var mlkem: MLKEM1024.PrivateKey?
     private var hello: Data?
     private var done = false
+    private var secret = Data()
+    /// Tests only: reveal this instead of the secret committed to.
+    var testingReveal: Data?
 
     init(identity: RemoteSigner, mode: Mode) {
         self.identity = identity
@@ -125,8 +151,13 @@ final class HandshakeInitiator {
         let m = try MLKEM1024.PrivateKey.generate()
         var w = ByteWriter()
         w.raw(Data(Kind.hello)); w.u8(Kind.version)
-        if case .pairing = mode { w.u8(1) } else { w.u8(0) }
-        w.raw(random(Size.nonce))
+        switch mode {
+        case .paired: w.u8(0); w.raw(random(Size.nonce))
+        case .pairing: w.u8(1); w.raw(random(Size.nonce))
+        case .compare:
+            secret = random(Compare.secretSize)
+            w.u8(2); w.raw(Compare.commitment(secret))
+        }
         w.raw(x.publicKey.rawRepresentation); w.raw(m.publicKey.rawRepresentation)
         xwing = x; mlkem = m; hello = w.data
         return w.data
@@ -151,16 +182,20 @@ final class HandshakeInitiator {
         } catch {
             throw RemoteError.authenticationFailed
         }
-        let host = try open(proof: sealed, signedOver: th2, context: "host", key: schedule.key("host handshake"))
+        let (host, _) = try open(proof: sealed, signedOver: th2, context: "host", key: schedule.key("host handshake"))
         if case .paired(let expected) = mode, host != expected { throw RemoteError.untrustedPeer }
+        let comparing: Bool = if case .compare = mode { true } else { false }
 
         let th3 = transcript(hello, reply)
-        let finishSealed = try seal(proof: identity, signing: th3, context: "viewer", key: schedule.key("viewer handshake"))
+        let finishSealed = try seal(proof: identity, signing: th3, context: "viewer", key: schedule.key("viewer handshake"),
+                                    extra: comparing ? (testingReveal ?? secret) : Data())
         var w = ByteWriter()
         w.u8(Kind.finish); w.raw(finishSealed)
         let th4 = transcript(hello, reply, w.data)
         let outcome = HandshakeOutcome(keys: ChannelKeys(send: schedule.key("viewer to host", salt: th4), receive: schedule.key("host to viewer", salt: th4)),
-                                       peer: host, pairing: psk != nil, sessionID: bytes(schedule.key("session", salt: th4)))
+                                       peer: host, pairing: psk != nil || comparing, sessionID: bytes(schedule.key("session", salt: th4)),
+                                       sas: comparing ? Compare.digits(schedule, th2: th2, secret: secret) : nil)
+        secret = Data()
         return (w.data, outcome)
     }
 }
@@ -171,12 +206,17 @@ final class HandshakeResponder {
     /// Asked only when a viewer asks to pair, and then once: the host's slot uses its code up.
     private let pairingCode: () -> PairingCode?
     private let isTrusted: (RemotePublicIdentity) -> Bool
-    private var state: (hello: Data, reply: Data, schedule: Schedule, pairing: Bool)?
+    /// Whether a viewer may pair by comparing digits (the user confirms on both Macs).
+    private let allowsComparing: Bool
+    private enum Pairing { case none, code, compare(commitment: Data) }
+    private var state: (hello: Data, reply: Data, schedule: Schedule, pairing: Pairing, th2: Data)?
     private var done = false
 
-    init(identity: RemoteSigner, pairing: @escaping () -> PairingCode?, isTrusted: @escaping (RemotePublicIdentity) -> Bool) {
+    init(identity: RemoteSigner, pairing: @escaping () -> PairingCode?, allowsComparing: Bool = false,
+         isTrusted: @escaping (RemotePublicIdentity) -> Bool) {
         self.identity = identity
         pairingCode = pairing
+        self.allowsComparing = allowsComparing
         self.isTrusted = isTrusted
     }
     convenience init(identity: RemoteSigner, pairingCode: PairingCode?, isTrusted: @escaping (RemotePublicIdentity) -> Bool) {
@@ -195,8 +235,8 @@ final class HandshakeResponder {
         var r = ByteReader(hello)
         guard try r.raw(4) == Data(Kind.hello) else { throw RemoteError.malformed }
         guard try r.u8() == Kind.version else { throw RemoteError.unsupportedVersion }
-        let pairing = try r.bool()
-        _ = try r.raw(Size.nonce)
+        let mode = try r.u8()
+        let nonce = try r.raw(Size.nonce)
         let x: XWingMLKEM768X25519.PublicKey, m: MLKEM1024.PublicKey
         do {
             x = try XWingMLKEM768X25519.PublicKey(rawRepresentation: try r.raw(Size.xwingPublic))
@@ -206,9 +246,17 @@ final class HandshakeResponder {
         }
         try r.end()
         var psk: SymmetricKey?
-        if pairing {
+        let pairing: Pairing
+        switch mode {
+        case 0: pairing = .none
+        case 1:
             guard let code = pairingCode() else { throw RemoteError.authenticationFailed }
             psk = code.presharedKey
+            pairing = .code
+        case 2:
+            guard allowsComparing else { throw RemoteError.authenticationFailed }
+            pairing = .compare(commitment: nonce)
+        default: throw RemoteError.malformed
         }
         let ex = try x.encapsulate(), em = try m.encapsulate()
         var w = ByteWriter()
@@ -217,21 +265,34 @@ final class HandshakeResponder {
         let th2 = transcript(hello, w.data)
         let schedule = Schedule(xwing: ex.sharedSecret, mlkem: em.sharedSecret, psk: psk, salt: th2)
         w.raw(try seal(proof: identity, signing: th2, context: "host", key: schedule.key("host handshake")))
-        state = (Data(hello), w.data, schedule, pairing)
+        state = (Data(hello), w.data, schedule, pairing, th2)
         return w.data
     }
 
     func finish(_ message: Data) throws -> HandshakeOutcome {
         guard let s = state else { throw RemoteError.unexpectedMessage }
         state = nil
-        guard message.count == 1 + Size.proof + Size.tag, message.first == Kind.finish else { throw RemoteError.malformed }
+        var extra = 0
+        if case .compare = s.pairing { extra = Compare.secretSize }
+        guard message.count == 1 + Size.proof + extra + Size.tag, message.first == Kind.finish else { throw RemoteError.malformed }
         let th3 = transcript(s.hello, s.reply)
-        let viewer = try open(proof: message.dropFirst(), signedOver: th3, context: "viewer", key: s.schedule.key("viewer handshake"))
-        // Pairing: the code proved the viewer is the one the user typed it into. Otherwise it must be paired already.
-        guard s.pairing || isTrusted(viewer) else { throw RemoteError.untrustedPeer }
+        let (viewer, revealed) = try open(proof: message.dropFirst(), signedOver: th3, context: "viewer",
+                                          key: s.schedule.key("viewer handshake"), extra: extra)
+        var sas: String?
+        switch s.pairing {
+        case .compare(let commitment):
+            // The secret must be the one committed to before the host's reply was seen.
+            guard Compare.commitment(revealed) == commitment else { throw RemoteError.authenticationFailed }
+            sas = Compare.digits(s.schedule, th2: s.th2, secret: revealed)
+        case .code: break
+        case .none:
+            // Not pairing: it must be a Mac paired already.
+            guard isTrusted(viewer) else { throw RemoteError.untrustedPeer }
+        }
         let th4 = transcript(s.hello, s.reply, Data(message))
+        let pairing: Bool = if case .none = s.pairing { false } else { true }
         return HandshakeOutcome(keys: ChannelKeys(send: s.schedule.key("host to viewer", salt: th4), receive: s.schedule.key("viewer to host", salt: th4)),
-                                peer: viewer, pairing: s.pairing, sessionID: bytes(s.schedule.key("session", salt: th4)))
+                                peer: viewer, pairing: pairing, sessionID: bytes(s.schedule.key("session", salt: th4)), sas: sas)
     }
 }
 

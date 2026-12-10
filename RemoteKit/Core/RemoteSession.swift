@@ -11,9 +11,9 @@ final class RemoteSession {
         }
         fileprivate let kind: Kind
         /// `pairing`: asked for the host's code when (and only when) a viewer asks to pair.
-        static func host(identity: RemoteSigner, pairing: @escaping () -> PairingCode?,
+        static func host(identity: RemoteSigner, pairing: @escaping () -> PairingCode?, allowsComparing: Bool = false,
                          isTrusted: @escaping (RemotePublicIdentity) -> Bool) -> Role {
-            Role(kind: .host(HandshakeResponder(identity: identity, pairing: pairing, isTrusted: isTrusted)))
+            Role(kind: .host(HandshakeResponder(identity: identity, pairing: pairing, allowsComparing: allowsComparing, isTrusted: isTrusted)))
         }
         static func host(identity: RemoteSigner, pairingCode: PairingCode?, isTrusted: @escaping (RemotePublicIdentity) -> Bool) -> Role {
             host(identity: identity, pairing: { pairingCode }, isTrusted: isTrusted)
@@ -36,6 +36,8 @@ final class RemoteSession {
     private(set) var state: State
     private(set) var peer: RemotePublicIdentity?
     private(set) var sessionID: Data?
+    /// Pairing by comparing: the six digits to show (the same on the other Mac).
+    private(set) var sas: String?
 
     private var decoder = FrameDecoder(maxFrameSize: RemoteLimits.maxHandshakeFrame)
     private var initiator: HandshakeInitiator?
@@ -131,6 +133,7 @@ final class RemoteSession {
         channel = SecureChannel(keys: outcome.keys)
         peer = outcome.peer
         sessionID = outcome.sessionID
+        sas = outcome.sas
         decoder.maxFrameSize = RemoteLimits.maxFrame
         state = .open
         onEvent(.established(peer: outcome.peer, pairing: outcome.pairing))

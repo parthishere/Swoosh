@@ -60,6 +60,30 @@ struct RemoteKeyEvent: Equatable {
     var modifiers: UInt64
 }
 
+/// What was copied (or dropped on a window), going to the other Mac's clipboard. Files travel
+/// separately, in chunks, under the transfer's number.
+struct RemoteClipboard: Equatable {
+    enum Item: Equatable {
+        case text(String)
+        /// An image, by its type (public.png, public.tiff…).
+        case image(type: String, data: Data)
+        case files(transfer: UInt32, names: [String], sizes: [UInt64])
+    }
+    var items: [Item]
+    /// Dropped on a window (the host says "Copied to …"), rather than copied.
+    var dropped: Bool
+}
+
+struct RemoteFileChunk: Equatable {
+    var transfer: UInt32
+    /// Which file of the transfer.
+    var file: UInt32
+    var offset: UInt64
+    var data: Data
+    /// The file's last chunk.
+    var last: Bool
+}
+
 enum RemoteMessage: Equatable {
     /// Host → viewer, first: who it is.
     case hello(name: String, version: UInt16)
@@ -82,10 +106,26 @@ enum RemoteMessage: Equatable {
     case bye(reason: String)
     /// Host → viewer: a request it didn't do, and why.
     case denied(reason: String)
+    /// Pairing by comparing: the user saw the same digits (or not).
+    case pairConfirm(accepted: Bool)
+    /// Host → viewer: the network addresses to wake it by (Wake-on-LAN).
+    case hostDetails(wakeMACs: [String])
+    /// Viewer → host: the viewer's copy was resized; resize the real window (points).
+    case resize(window: UInt32, width: Double, height: Double)
+    /// Viewer → host: small pictures of the shared windows, for the picker.
+    case requestThumbnails
+    case thumbnail(window: UInt32, jpeg: Data)
+    case requestIcon(bundleID: String)
+    case icon(bundleID: String, png: Data)
+    case clipboard(RemoteClipboard)
+    case fileChunk(RemoteFileChunk)
+    /// The files of a transfer arrived (and are on the clipboard), or didn't.
+    case transferDone(transfer: UInt32, ok: Bool)
 
     private enum Tag: UInt8 {
         case hello = 1, windows, apps, subscribe, unsubscribe, requestKeyframe, launch, frame, pointer, key
         case windowClosed, ping, pong, bye, denied
+        case pairConfirm, hostDetails, resize, requestThumbnails, thumbnail, requestIcon, icon, clipboard, fileChunk, transferDone
     }
 
     var encoded: Data {
@@ -121,6 +161,31 @@ enum RemoteMessage: Equatable {
         case .pong(let n): w.u8(Tag.pong.rawValue); w.u64(n)
         case .bye(let reason): w.u8(Tag.bye.rawValue); w.string(reason)
         case .denied(let reason): w.u8(Tag.denied.rawValue); w.string(reason)
+        case .pairConfirm(let ok): w.u8(Tag.pairConfirm.rawValue); w.bool(ok)
+        case .hostDetails(let macs):
+            w.u8(Tag.hostDetails.rawValue); w.u8(UInt8(min(macs.count, RemoteLimits.maxMACs)))
+            for m in macs.prefix(RemoteLimits.maxMACs) { w.string(m) }
+        case .resize(let id, let width, let height): w.u8(Tag.resize.rawValue); w.u32(id); w.f64(width); w.f64(height)
+        case .requestThumbnails: w.u8(Tag.requestThumbnails.rawValue)
+        case .thumbnail(let id, let jpeg): w.u8(Tag.thumbnail.rawValue); w.u32(id); w.blob(jpeg)
+        case .requestIcon(let id): w.u8(Tag.requestIcon.rawValue); w.string(id)
+        case .icon(let id, let png): w.u8(Tag.icon.rawValue); w.string(id); w.blob(png)
+        case .clipboard(let c):
+            w.u8(Tag.clipboard.rawValue); w.bool(c.dropped); w.u8(UInt8(min(c.items.count, 8)))
+            for item in c.items.prefix(8) {
+                switch item {
+                case .text(let t): w.u8(0); w.string(t)
+                case .image(let type, let data): w.u8(1); w.string(type); w.blob(data)
+                case .files(let transfer, let names, let sizes):
+                    w.u8(2); w.u32(transfer); w.u32(UInt32(names.count))
+                    for n in names { w.string(n) }
+                    w.u32(UInt32(sizes.count))
+                    for z in sizes { w.u64(z) }
+                }
+            }
+        case .fileChunk(let c):
+            w.u8(Tag.fileChunk.rawValue); w.u32(c.transfer); w.u32(c.file); w.u64(c.offset); w.bool(c.last); w.blob(c.data)
+        case .transferDone(let t, let ok): w.u8(Tag.transferDone.rawValue); w.u32(t); w.bool(ok)
         }
         return w.data
     }
@@ -174,6 +239,44 @@ enum RemoteMessage: Equatable {
         case .pong: m = .pong(try r.u64())
         case .bye: m = .bye(reason: try r.string())
         case .denied: m = .denied(reason: try r.string())
+        case .pairConfirm: m = .pairConfirm(accepted: try r.bool())
+        case .hostDetails:
+            let n = Int(try r.u8())
+            guard n <= RemoteLimits.maxMACs else { throw RemoteError.tooLarge }
+            m = .hostDetails(wakeMACs: try (0..<n).map { _ in try r.string(max: 64) })
+        case .resize:
+            let id = try r.u32(), width = try r.finite(), height = try r.finite()
+            guard width > 0, height > 0, width <= 100_000, height <= 100_000 else { throw RemoteError.malformed }
+            m = .resize(window: id, width: width, height: height)
+        case .requestThumbnails: m = .requestThumbnails
+        case .thumbnail: m = .thumbnail(window: try r.u32(), jpeg: try r.blob(max: RemoteLimits.maxThumbnail))
+        case .requestIcon: m = .requestIcon(bundleID: try r.string(max: 256))
+        case .icon: m = .icon(bundleID: try r.string(max: 256), png: try r.blob(max: RemoteLimits.maxIcon))
+        case .clipboard:
+            let dropped = try r.bool()
+            let n = Int(try r.u8())
+            guard n <= 8 else { throw RemoteError.tooLarge }
+            var items: [RemoteClipboard.Item] = []
+            for _ in 0..<n {
+                switch try r.u8() {
+                case 0: items.append(.text(try r.string(max: RemoteLimits.maxClipboard)))
+                case 1: items.append(.image(type: try r.string(max: 256), data: try r.blob(max: RemoteLimits.maxClipboard)))
+                case 2:
+                    let transfer = try r.u32()
+                    let count = Int(try r.u32())
+                    guard count <= RemoteLimits.maxFiles else { throw RemoteError.tooLarge }
+                    let names = try (0..<count).map { _ in try r.string(max: 1024) }
+                    guard Int(try r.u32()) == count else { throw RemoteError.malformed }
+                    let sizes = try (0..<count).map { _ in try r.u64() }
+                    items.append(.files(transfer: transfer, names: names, sizes: sizes))
+                default: throw RemoteError.malformed
+                }
+            }
+            m = .clipboard(RemoteClipboard(items: items, dropped: dropped))
+        case .fileChunk:
+            let t = try r.u32(), f = try r.u32(), off = try r.u64(), last = try r.bool()
+            m = .fileChunk(RemoteFileChunk(transfer: t, file: f, offset: off, data: try r.blob(max: RemoteLimits.maxChunk), last: last))
+        case .transferDone: m = .transferDone(transfer: try r.u32(), ok: try r.bool())
         }
         try r.end()
         return m

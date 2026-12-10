@@ -15,3 +15,7 @@ compile() {
 echo "→ RemoteKit tests"
 compile -module-name RemoteKitTests -o "$BUILD/remotekit-test" "$ROOT"/RemoteKit/**/*.swift "$ROOT/Tests/RemoteKit/main.swift"
 "$BUILD/remotekit-test"
+
+echo "→ Feature tests (what's offered, clipboard, files, waking, reopening, the picker)"
+compile -module-name FeatureTests -o "$BUILD/feature-test" "$ROOT"/RemoteKit/**/*.swift "$ROOT/Tests/Features/main.swift"
+"$BUILD/feature-test"

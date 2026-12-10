@@ -15,6 +15,14 @@ struct HostWindow: Equatable {
     var frame: CGRect
     /// The window layer: 0 for ordinary windows.
     var layer: Int
+
+    /// Window IDs from here up stand for whole displays ("Whole screen").
+    static let screenBase: UInt32 = 0xFFFF_FF00
+    var isScreen: Bool { id >= Self.screenBase }
+    static func screen(index: Int, name: String, frame: CGRect) -> HostWindow {
+        HostWindow(id: screenBase + UInt32(clamping: max(0, min(index, 0xFE))), pid: 0, bundleID: "", app: "Whole screen",
+                   title: name, frame: frame, layer: 0)
+    }
 }
 
 struct RemoteSharePolicy: Codable, Equatable {
@@ -24,6 +32,10 @@ struct RemoteSharePolicy: Codable, Equatable {
     var sharedWindows: Set<UInt32> = []
     /// A viewer may open any app (but the never-shared ones); the apps it opens are shared with it.
     var anyApp = false
+    /// Every window is offered (but the never-shared apps' and untitled ones).
+    var allWindows = false
+    /// Each display is offered as "Whole screen": everything on it can be seen and clicked.
+    var shareScreen = false
 
     /// Never shared, whatever the settings say: controlling them from another Mac could pair more
     /// Macs, grant permissions, or read passwords.
@@ -32,6 +44,12 @@ struct RemoteSharePolicy: Codable, Equatable {
         "com.apple.systempreferences", "com.apple.Settings",
         "com.apple.SecurityAgent", "com.apple.loginwindow", "com.apple.LocalAuthentication.UIAgent",
         "com.apple.coreautha", "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.ScreenSaver.Engine",
+        // Password managers: never offered, so a secret can't be shown or typed out remotely.
+        "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx", "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc", "com.lastpass.LastPass", "com.dashlane.dashlanephonefinal", "com.dashlane.Dashlane",
+        "me.proton.pass.electron", "in.sinew.Enpass-Desktop", "com.markmcguill.strongbox.mac", "com.outercorner.Secrets",
+        "com.nordpass.macos.NordPass", "com.siber.roboform", "com.keepersecurity.passwordmanager", "com.sinew.Enpass-Desktop",
+        "com.apple.Passwords.MenuBarExtra",
     ].reduce(into: Set<String>()) { $0.insert($1.lowercased()) }
 
     private enum CodingKeys: String, CodingKey { case sharedApps }
@@ -39,14 +57,18 @@ struct RemoteSharePolicy: Codable, Equatable {
     static func allowed(_ bundleID: String) -> Bool { !neverShared.contains(bundleID.lowercased()) }
 
     func isShared(_ w: HostWindow) -> Bool {
-        w.layer == 0 && Self.allowed(w.bundleID) && (sharedApps.contains(w.bundleID) || sharedWindows.contains(w.id))
+        if w.isScreen { return shareScreen }
+        // Untitled windows are left out: they're often secrets' prompts, or not windows at all.
+        guard w.layer == 0, Self.allowed(w.bundleID), !w.title.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        return allWindows || sharedApps.contains(w.bundleID) || sharedWindows.contains(w.id)
     }
     func shared(_ windows: [HostWindow]) -> [HostWindow] { windows.filter(isShared) }
     func mayLaunch(_ bundleID: String) -> Bool { Self.allowed(bundleID) && (anyApp || sharedApps.contains(bundleID)) }
     func windowInfo(_ windows: [HostWindow]) -> [RemoteWindowInfo] {
         shared(windows).prefix(RemoteLimits.maxWindows).map {
             RemoteWindowInfo(id: $0.id, app: String($0.app.prefix(256)), bundleID: String($0.bundleID.prefix(256)),
-                             title: String($0.title.prefix(1024)), width: $0.frame.width, height: $0.frame.height)
+                             title: String(($0.isScreen ? "Whole screen — \($0.title)" : $0.title).prefix(1024)),
+                             width: $0.frame.width, height: $0.frame.height)
         }
     }
 }
@@ -94,7 +116,8 @@ struct RemoteInputGate {
         guard canControl else { return .drop(.viewOnly) }
         guard let target else { return .drop(.notShared) }
         let p = Self.point(e.x, e.y, in: target.frame)
-        let top = Self.isTop(target, at: p, in: stack)
+        // The whole screen: whatever is at that point is what's being clicked.
+        let top = target.isScreen || Self.isTop(target, at: p, in: stack)
         switch e.kind {
         case .up:
             guard buttons.remove(e.button) != nil else { return .drop(.notPressed) }
@@ -125,7 +148,8 @@ struct RemoteInputGate {
             guard keys.remove(e.keyCode) != nil else { return .drop(.notPressed) }
             return .post(pid: target.pid)
         }
-        guard focused else { return raised ? .drop(.covered) : .focus }
+        // The whole screen: keys go to whatever has focus there (pid 0: system-wide).
+        guard focused || target.isScreen else { return raised ? .drop(.covered) : .focus }
         keys.insert(e.keyCode)
         return .post(pid: target.pid)
     }

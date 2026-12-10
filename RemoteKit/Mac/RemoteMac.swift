@@ -27,7 +27,14 @@ final class MacHostEnvironment: RemoteHostEnvironment {
     /// true when it took care of it.
     static var raiseHook: ((HostWindow) -> Bool)?
 
-    init(sink: @escaping (RemoteVideoFrame) -> Void) { self.sink = sink }
+    /// Where files from viewers are written.
+    private let incoming: URL
+
+    init(sink: @escaping (RemoteVideoFrame) -> Void,
+         incoming: URL = FileManager.default.temporaryDirectory.appendingPathComponent("remote-incoming")) {
+        self.sink = sink
+        self.incoming = incoming
+    }
 
     private struct Listed {
         var window: HostWindow
@@ -65,7 +72,30 @@ final class MacHostEnvironment: RemoteHostEnvironment {
     func windows() -> [HostWindow] {
         listed().filter { l in
             l.regular && l.window.layer == 0 && l.window.frame.width >= 40 && l.window.frame.height >= 40 && !l.window.bundleID.isEmpty
-        }.map(\.window)
+        }.map(\.window) + Self.screens()
+    }
+
+    /// Each display, as a "window" standing for the whole screen (the policy decides whether it's offered).
+    static func screens() -> [HostWindow] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
+        let names = MainActor.assumeIsolated {
+            Dictionary(NSScreen.screens.compactMap { s -> (CGDirectDisplayID, String)? in
+                guard let n = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+                return (n.uint32Value, s.localizedName)
+            }) { a, _ in a }
+        }
+        return ids.prefix(Int(count)).enumerated().map { i, id in
+            HostWindow.screen(index: i, name: names[id] ?? "Display \(i + 1)", frame: CGDisplayBounds(id))
+        }
+    }
+    static func displayID(for screen: HostWindow) -> CGDirectDisplayID? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard screen.isScreen, CGGetActiveDisplayList(16, &ids, &count) == .success else { return nil }
+        let i = Int(screen.id - HostWindow.screenBase)
+        return i < Int(count) ? ids[i] : nil
     }
 
     /// ClickKit's own windows by window ID: whether each lets clicks through. A window not yet on
@@ -157,8 +187,13 @@ final class MacHostEnvironment: RemoteHostEnvironment {
     func postKey(_ e: RemoteKeyEvent, pid: pid_t, modifiers: UInt64) {
         guard let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(e.keyCode), keyDown: e.down) else { return }
         ev.flags = CGEventFlags(rawValue: modifiers)
-        // To that app's process only: never through the system, so no system shortcut runs.
-        ev.postToPid(pid)
+        if pid == 0 {
+            // The whole screen: through the system, like a keyboard.
+            ev.post(tap: .cghidEventTap)
+        } else {
+            // To that app's process only: never through the system, so no system shortcut runs.
+            ev.postToPid(pid)
+        }
     }
 
     func releaseButtons(_ buttons: Set<RemotePointerEvent.Button>) {
@@ -222,6 +257,60 @@ final class MacHostEnvironment: RemoteHostEnvironment {
     func requestKeyframe(_ id: UInt32) { captures[id]?.requestKeyframe() }
     func stopAll() { for id in Array(captures.keys) { stopCapture(id) } }
 
+    private func axWindow(_ w: HostWindow) -> AXUIElement? {
+        let list: [AXUIElement] = axValue(AXUIElementCreateApplication(w.pid), kAXWindowsAttribute) ?? []
+        return list.first { var id: CGWindowID = 0; return axWindowID($0, &id) == .success && id == w.id }
+    }
+
+    func resize(_ w: HostWindow, to size: CGSize) {
+        guard let el = axWindow(w) else { return }
+        var s = CGSize(width: max(100, size.width), height: max(60, size.height))
+        if let v = AXValueCreate(.cgSize, &s) { AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, v) }
+        cache = nil
+    }
+
+    private static var shareable: (at: TimeInterval, content: SCShareableContent)?
+    private static func content(_ done: @escaping (SCShareableContent?) -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let c = shareable, now - c.at < 1.5 { return done(c.content) }
+        SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { content, _ in
+            if let content { shareable = (ProcessInfo.processInfo.systemUptime, content) }
+            done(content)
+        }
+    }
+    static func filter(for w: HostWindow, in content: SCShareableContent) -> SCContentFilter? {
+        if w.isScreen {
+            guard let id = displayID(for: w), let d = content.displays.first(where: { $0.displayID == id }) else { return nil }
+            return SCContentFilter(display: d, excludingWindows: [])
+        }
+        guard let win = content.windows.first(where: { $0.windowID == w.id }) else { return nil }
+        return SCContentFilter(desktopIndependentWindow: win)
+    }
+
+    func thumbnail(_ w: HostWindow, _ done: @escaping (Data?) -> Void) {
+        Self.content { content in
+            guard let content, let filter = Self.filter(for: w, in: content) else { return done(nil) }
+            let c = SCStreamConfiguration()
+            let scale = min(1, 480 / max(1, w.frame.width))
+            c.width = max(16, Int(w.frame.width * scale)); c.height = max(16, Int(w.frame.height * scale))
+            c.showsCursor = false
+            SCScreenshotManager.captureImage(contentFilter: filter, configuration: c) { image, _ in
+                done(image.flatMap { RemoteImages.jpeg($0, quality: 0.6) })
+            }
+        }
+    }
+
+    func icon(_ bundleID: String) -> Data? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        return RemoteImages.png(NSWorkspace.shared.icon(forFile: url.path), size: 256)
+    }
+
+    func setClipboard(_ c: RemoteClipboard, files: [URL]) {
+        MainActor.assumeIsolated { MacClipboard.write(c, files: files) }
+    }
+
+    func incomingFolder() -> URL { incoming }
+
     /// Windows that changed size get their capture resized.
     func updateCaptures() {
         guard !captures.isEmpty else { return }
@@ -232,7 +321,9 @@ final class MacHostEnvironment: RemoteHostEnvironment {
 /// One window's ScreenCaptureKit stream, encoded as it comes. Frames only come when the window
 /// changes; the last picture is kept, so a viewer that asks gets a key frame at once.
 final class RemoteWindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
-    static let maxPixels = 2560 * 1600, fps = 30
+    /// Up to 8K worth of pixels: a window is captured at its Mac's full Retina resolution.
+    static let maxPixels = 7680 * 4320, fps = 30
+    private let window: HostWindow
     private let id: UInt32
     private var size: CGSize
     private let sink: (RemoteVideoFrame) -> Void
@@ -248,6 +339,7 @@ final class RemoteWindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     init(window: HostWindow, sink: @escaping (RemoteVideoFrame) -> Void) {
         id = window.id
+        self.window = window
         size = window.frame.size
         self.sink = sink
         queue = DispatchQueue(label: "clickkit.remote.capture.\(window.id)")
@@ -269,8 +361,7 @@ final class RemoteWindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start() {
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { [weak self] content, _ in
-            guard let self, let window = content?.windows.first(where: { $0.windowID == self.id }) else { return }
-            let filter = SCContentFilter(desktopIndependentWindow: window)
+            guard let self, let content, let filter = MacHostEnvironment.filter(for: self.window, in: content) else { return }
             self.scale = CGFloat(filter.pointPixelScale)
             let s = SCStream(filter: filter, configuration: self.configuration(), delegate: self)
             do {

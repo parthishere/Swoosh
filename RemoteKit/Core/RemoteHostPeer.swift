@@ -21,6 +21,25 @@ protocol RemoteHostEnvironment: AnyObject {
     func startCapture(_ w: HostWindow)
     func stopCapture(_ id: UInt32)
     func requestKeyframe(_ id: UInt32)
+    /// Resizes the real window (points), as the viewer resized its copy.
+    func resize(_ w: HostWindow, to size: CGSize)
+    /// A small JPEG of the window, for the viewer's picker.
+    func thumbnail(_ w: HostWindow, _ done: @escaping (Data?) -> Void)
+    /// The app's icon, as PNG.
+    func icon(_ bundleID: String) -> Data?
+    /// Puts what the viewer copied (or dropped) on this Mac's clipboard; `files` are the
+    /// transfer's files, already here.
+    func setClipboard(_ c: RemoteClipboard, files: [URL])
+    /// Where files from viewers are written.
+    func incomingFolder() -> URL
+}
+
+extension RemoteHostEnvironment {
+    func resize(_ w: HostWindow, to size: CGSize) {}
+    func thumbnail(_ w: HostWindow, _ done: @escaping (Data?) -> Void) { done(nil) }
+    func icon(_ bundleID: String) -> Data? { nil }
+    func setClipboard(_ c: RemoteClipboard, files: [URL]) {}
+    func incomingFolder() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("remote-incoming") }
 }
 
 /// The host's side of one viewer's session: what it may see, and what its input may do. Nothing
@@ -42,6 +61,12 @@ final class RemoteHostPeer {
     private var lastApps: [RemoteAppInfo]?
     /// Apps this viewer opened while any app was allowed: shared with it (only) from then on.
     private var launched: Set<String> = []
+    /// Files on their way from the viewer, and the clipboard they belong to.
+    private var receiving: (receiver: FileReceiver, clipboard: RemoteClipboard)?
+    static let maxTransfer: UInt64 = 4 << 30
+
+    /// The host's clipboard may be sent to this viewer (one that can control, as copying is).
+    var mayReceiveClipboard: Bool { accepted && !ended && canControl() }
     private var pointerLimit = RateLimiter(rate: 1000, burst: 200, now: Date().timeIntervalSince1970)
     private var keyLimit = RateLimiter(rate: 200, burst: 100, now: Date().timeIntervalSince1970)
 
@@ -125,8 +150,57 @@ final class RemoteHostPeer {
             pointer(e)
         case .key(let e):
             key(e)
+        case .resize(let id, let width, let height):
+            guard canControl(), let w = watchedWindow(id), !w.isScreen else { return }
+            env.resize(w, to: CGSize(width: width, height: height))
+        case .requestThumbnails:
+            let p = effectivePolicy()
+            for w in p.shared(env.windows()).prefix(64) {
+                env.thumbnail(w) { [weak self] data in
+                    guard let self, !self.ended, let data, data.count <= RemoteLimits.maxThumbnail else { return }
+                    self.send(.thumbnail(window: w.id, jpeg: data))
+                }
+            }
+        case .requestIcon(let bundleID):
+            let p = effectivePolicy()
+            let known = p.shared(env.windows()).contains { $0.bundleID == bundleID } || p.mayLaunch(bundleID)
+            guard known, RemoteSharePolicy.allowed(bundleID), let png = env.icon(bundleID), png.count <= RemoteLimits.maxIcon else { return }
+            send(.icon(bundleID: bundleID, png: png))
+        case .clipboard(let c):
+            clipboard(c)
+        case .fileChunk(let chunk):
+            fileChunk(chunk)
         default:
             break
+        }
+    }
+
+    private func clipboard(_ c: RemoteClipboard) {
+        guard canControl() else { return }
+        receiving?.receiver.discard()
+        receiving = nil
+        guard let files = c.items.first(where: { if case .files = $0 { return true }; return false }) else {
+            return env.setClipboard(c, files: [])
+        }
+        let folder = env.incomingFolder().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            receiving = (try FileReceiver(item: files, into: folder, maxTotal: Self.maxTransfer), c)
+        } catch {
+            if case .files(let t, _, _) = files { send(.transferDone(transfer: t, ok: false)) }
+        }
+    }
+
+    private func fileChunk(_ chunk: RemoteFileChunk) {
+        guard let r = receiving, chunk.transfer == r.receiver.transfer else { return }
+        do {
+            if let urls = try r.receiver.receive(chunk) {
+                receiving = nil
+                env.setClipboard(r.clipboard, files: urls)
+                send(.transferDone(transfer: chunk.transfer, ok: true))
+            }
+        } catch {
+            receiving = nil
+            send(.transferDone(transfer: chunk.transfer, ok: false))
         }
     }
 
@@ -179,6 +253,8 @@ final class RemoteHostPeer {
     /// The session is over: let go of everything, stop every capture.
     func end() {
         guard !ended else { return }
+        receiving?.receiver.discard()
+        receiving = nil
         releaseHeld()
         for id in subscribed.sorted() { env.stopCapture(id) }
         subscribed = []

@@ -6,7 +6,8 @@ import Network
 // the session's own post-quantum handshake and AES-256-GCM records do the encrypting.
 
 enum RemoteNet {
-    static let serviceType = "_clickkit-rw._tcp"
+    /// The Bonjour service type (each app sets its own).
+    nonisolated(unsafe) static var serviceType = "_shwoosh._tcp"
 
     static func parameters(loopbackOnly: Bool = false) -> NWParameters {
         let tcp = NWProtocolTCP.Options()
@@ -57,6 +58,8 @@ final class RemoteConnection {
     /// Bytes handed to the network not yet sent: video holds back when this grows.
     var pendingBytes: Int { dispatchPrecondition(condition: .onQueue(queue)); return unsent }
     var peer: RemotePublicIdentity? { session.peer }
+    /// Pairing by comparing: the six digits to show. (Read from any thread but the queue's.)
+    var sas: String? { queue.sync { session.sas } }
     var isOpen: Bool { session.state == .open }
 
     static func connect(to endpoint: NWEndpoint, queue: DispatchQueue, handshakeTimeout: TimeInterval = 10,
@@ -116,6 +119,27 @@ final class RemoteConnection {
         }
     }
 
+    /// Sends a stream of messages (a file's chunks) as fast as the network takes them, without
+    /// queueing more than a few megabytes: `next` is asked for each one, nil when done.
+    func sendPaced(_ next: @escaping () -> RemoteMessage?, done: @escaping () -> Void = {}) {
+        queue.async {
+            self.paced.append((next, done))
+            self.pump()
+        }
+    }
+    private var paced: [(next: () -> RemoteMessage?, done: () -> Void)] = []
+    private static let pacedBacklog = 4 * 1024 * 1024
+    private func pump() {
+        while let current = paced.first, session.state == .open, unsent < Self.pacedBacklog {
+            guard let m = current.next() else {
+                paced.removeFirst()
+                current.done()
+                continue
+            }
+            session.send(m)
+        }
+    }
+
     private func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, complete, error in
             guard let self else { return }
@@ -137,6 +161,7 @@ final class RemoteConnection {
             guard let self else { return }
             self.unsent -= bytes.count
             for w in self.video.drained(unsent: self.unsent) { self.onNeedKeyframe(w) }
+            if !self.paced.isEmpty { self.pump() }
         })
     }
 
@@ -157,6 +182,7 @@ final class RemoteConnection {
             onEvent = { _ in }
             observer = { _ in }
             onNeedKeyframe = { _ in }
+            paced = []
         }
     }
 
@@ -243,12 +269,16 @@ final class RemoteListener {
     var port: UInt16? { lock.lock(); defer { lock.unlock() }; return _port }
     var refusedConnections: Int { lock.lock(); defer { lock.unlock() }; return _refused }
 
+    /// Tried first (so a Mac added by address finds it); any free port if it's taken.
+    private let preferredPort: UInt16?
+
     /// `advertise`: the Bonjour name to be found by (nil: not advertised).
-    init(advertise: String?, loopbackOnly: Bool = false, queue: DispatchQueue, handshakeTimeout: TimeInterval = 10,
+    init(advertise: String?, loopbackOnly: Bool = false, port: UInt16? = nil, queue: DispatchQueue, handshakeTimeout: TimeInterval = 10,
          limiter: AttemptLimiter = AttemptLimiter(maxFailures: 5, window: 300, lockout: 900),
          role: @escaping () -> RemoteSession.Role?, onConnection: @escaping (RemoteConnection) -> Void) {
         self.advertise = advertise
         self.loopbackOnly = loopbackOnly
+        preferredPort = port
         self.queue = queue
         self.handshakeTimeout = handshakeTimeout
         self.limiter = limiter
@@ -257,7 +287,10 @@ final class RemoteListener {
     }
 
     func start() {
-        guard listener == nil, let l = try? NWListener(using: RemoteNet.parameters(loopbackOnly: loopbackOnly)) else { return }
+        guard listener == nil else { return }
+        let params = RemoteNet.parameters(loopbackOnly: loopbackOnly)
+        let fixed = preferredPort.flatMap(NWEndpoint.Port.init(rawValue:)).flatMap { try? NWListener(using: params, on: $0) }
+        guard let l = fixed ?? (try? NWListener(using: params)) else { return }
         if let advertise { l.service = NWListener.Service(name: advertise, type: RemoteNet.serviceType) }
         l.stateUpdateHandler = { [weak self, weak l] state in
             guard let self else { return }

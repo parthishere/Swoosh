@@ -23,6 +23,11 @@ enum RemoteViewport {
 
     static func inside(_ n: (x: Double, y: Double)) -> Bool { (0...1).contains(n.x) && (0...1).contains(n.y) }
 
+    /// ⌘Q stays on this Mac (it closes the remote window here); every other shortcut goes across.
+    static func staysLocal(keyCode: UInt16, modifiers: UInt64) -> Bool {
+        keyCode == 12 && modifiers == 0x10_0000
+    }
+
     /// NSEvent.ModifierFlags and CGEventFlags share their modifier bits.
     static func modifiers(fromAppKit raw: UInt) -> UInt64 { RemoteInputGate.modifiers(UInt64(raw)) }
 }

@@ -7,11 +7,15 @@ struct TrustedPeer: Codable, Equatable, Identifiable {
     /// May click and type in shared windows (otherwise view only).
     var canControl: Bool
     var added = Date()
+    /// Reached by address (over Tailscale or any route), when it isn't found nearby.
+    var address: RemoteAddress? = nil
+    /// Its hardware addresses, to wake it (it tells them when connected).
+    var wakeMACs: [String]? = nil
     var id: String { identity.fingerprint }
 
     static func == (a: Self, b: Self) -> Bool {
         a.name == b.name && a.identity == b.identity && a.canControl == b.canControl
-            && abs(a.added.timeIntervalSince(b.added)) < 1
+            && abs(a.added.timeIntervalSince(b.added)) < 1 && a.address == b.address && a.wakeMACs == b.wakeMACs
     }
 }
 
